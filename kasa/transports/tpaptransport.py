@@ -1135,6 +1135,9 @@ XhBkdDAKBggqhkjOPQQDAgNJADBGAiEA+7j5jemtXcGYN0unH+9rjVhVAL7WrsOi
     def __init__(self, *, config: DeviceConfig) -> None:
         """Create the transport."""
         super().__init__(config=config)
+        # If credentials weren't supplied but a tpap.v1 credentials_hash is,
+        # decode it back into self._credentials so we can auth on reconnect.
+        self._maybe_restore_creds_from_hash()
         self._http_client: HttpClient = HttpClient(self._config)
         self._ssl_context: ssl.SSLContext | bool | None = None
         protocol = "https" if config.connection_type.https else "http"
@@ -1149,6 +1152,26 @@ XhBkdDAKBggqhkjOPQQDAgNJADBGAiEA+7j5jemtXcGYN0unH+9rjVhVAL7WrsOi
         self._send_lock: asyncio.Lock = asyncio.Lock()
         self._encryption_session = TpapEncryptionSession(self)
 
+    def _maybe_restore_creds_from_hash(self) -> None:
+        """If credentials_hash is the tpap.v1 blob, restore creds from it."""
+        import json as _json
+        from kasa.credentials import Credentials
+        ch = self._config.credentials_hash or ""
+        if not ch.startswith("tpap.v1:"):
+            return
+        existing = self._credentials
+        if existing and getattr(existing, "username", None) and getattr(existing, "password", None):
+            return
+        try:
+            payload = _json.loads(
+                base64.urlsafe_b64decode(ch[len("tpap.v1:"):].encode()).decode()
+            )
+            self._credentials = Credentials(
+                username=payload.get("u"), password=payload.get("p")
+            )
+        except Exception:
+            pass
+
     @property
     def default_port(self) -> int:
         """Default port for the transport."""
@@ -1161,7 +1184,19 @@ XhBkdDAKBggqhkjOPQQDAgNJADBGAiEA+7j5jemtXcGYN0unH+9rjVhVAL7WrsOi
 
     @property
     def credentials_hash(self) -> str | None:
-        """The hashed credentials used by the transport."""
+        """The hashed credentials used by the transport.
+
+        TPAP uses PAKE which needs the plaintext password to reconnect,
+        unlike KLAP where a derived hash works. To make HA persist creds
+        across restarts, expose them as a base64-encoded JSON blob here;
+        __init__ decodes them back. Stored in HA's root-owned .storage, same
+        security posture as secrets.yaml.
+        """
+        import json as _json
+        creds = self._credentials
+        if creds and getattr(creds, "username", None) and getattr(creds, "password", None):
+            payload = _json.dumps({"u": creds.username, "p": creds.password}, separators=(",", ":"))
+            return "tpap.v1:" + base64.urlsafe_b64encode(payload.encode()).decode()
         return self._config.credentials_hash
 
     def _build_app_url(self, *, tls_mode: int | None, port: int | None) -> URL:
